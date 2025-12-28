@@ -3,6 +3,7 @@ using BizFlow.OrderAPI.DbModels;
 using BizFlow.OrderAPI.DTOs;
 using BizFlow.OrderAPI.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 
 namespace BizFlow.OrderAPI.Controllers
 {
@@ -21,6 +22,9 @@ namespace BizFlow.OrderAPI.Controllers
             _productService = productService;
         }
 
+        // =========================
+        // POST: api/orders
+        // =========================
         [HttpPost]
         public async Task<IActionResult> CreateOrder(
             [FromBody] CreateOrderRequest request)
@@ -28,7 +32,21 @@ namespace BizFlow.OrderAPI.Controllers
             if (request.Items == null || !request.Items.Any())
                 return BadRequest("Đơn hàng rỗng.");
 
-            // 1️⃣ CHECK KHO + LẤY GIÁ (1 LẦN)
+            // =========================
+            // 0️⃣ KIỂM TRA KHÁCH HÀNG
+            // =========================
+            var customer = await _context.Customers
+                .FirstOrDefaultAsync(c =>
+                    c.Id == request.CustomerId &&
+                    c.StoreId == request.StoreId
+                );
+
+            if (customer == null)
+                return BadRequest("Khách hàng không tồn tại trong cửa hàng.");
+
+            // =========================
+            // 1️⃣ CHECK KHO + LẤY GIÁ
+            // =========================
             var checkStockRequest = request.Items.Select(i =>
                 new CheckStockRequest
                 {
@@ -47,7 +65,9 @@ namespace BizFlow.OrderAPI.Controllers
                 return BadRequest(
                     $"Sản phẩm ID {notEnough.ProductId} không đủ hàng.");
 
+            // =========================
             // 2️⃣ TẠO ĐƠN
+            // =========================
             var order = new Order
             {
                 OrderCode = $"ORD-{DateTime.Now:yyyyMMddHHmmss}",
@@ -81,25 +101,55 @@ namespace BizFlow.OrderAPI.Controllers
 
             order.TotalAmount = totalAmount;
 
-            // 3️⃣ GHI NỢ
+            // =========================
+            // 3️⃣ GHI NỢ & CHẶN HẠN MỨC
+            // =========================
             if (request.PaymentMethod == "Debt")
             {
+                // A. Tính tổng nợ hiện tại (theo Customer + Store)
+                var currentDebt = await _context.DebtLogs
+                    .Where(d =>
+                        d.CustomerId == request.CustomerId &&
+                        d.StoreId == request.StoreId
+                    )
+                    .SumAsync(d => d.Amount);
+
+                // B. Hạn mức tín dụng
+                decimal creditLimit = 50_000_000;
+
+                // C. Kiểm tra vượt hạn mức
+                if (currentDebt + totalAmount > creditLimit)
+                {
+                    return BadRequest(
+                        $"Khách đang nợ {currentDebt:N0}đ. " +
+                        $"Đơn này {totalAmount:N0}đ sẽ vượt hạn mức {creditLimit:N0}đ.");
+                }
+
+                // D. Ghi log tăng nợ
                 _context.DebtLogs.Add(new DebtLog
                 {
                     CustomerId = request.CustomerId,
                     StoreId = request.StoreId,
-                    Amount = totalAmount,
+                    Amount = totalAmount,          // + → tăng nợ
+                    Action = "Debit",
                     Reason = $"Nợ đơn hàng {order.OrderCode}",
                     CreatedAt = DateTime.UtcNow
                 });
+
+                // E. Đồng bộ Customer
+                customer.CurrentDebt += totalAmount;
             }
 
+            // =========================
             // 4️⃣ LƯU ĐƠN
+            // =========================
             order.Status = "Confirmed";
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
 
-            // 5️⃣ TRỪ KHO (SAU KHI LƯU)
+            // =========================
+            // 5️⃣ TRỪ KHO
+            // =========================
             foreach (var item in order.OrderItems)
             {
                 await _productService.DeductStockAsync(
@@ -111,7 +161,8 @@ namespace BizFlow.OrderAPI.Controllers
             return Ok(new
             {
                 Message = "Tạo đơn thành công",
-                OrderId = order.Id
+                OrderId = order.Id,
+                TotalAmount = order.TotalAmount
             });
         }
     }
